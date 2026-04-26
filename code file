@@ -1,0 +1,163 @@
+import pandas as pd
+import mysql.connector
+import json
+import os
+from datetime import datetime
+
+def log(msg):
+    os.makedirs("logs", exist_ok=True)
+    with open("logs/log.txt", "a") as f:
+        f.write(f"{datetime.now()} - {msg}\n")
+
+conn = mysql.connector.connect(
+    host="localhost",
+    user="root",
+    password="password"
+)
+cursor = conn.cursor()
+
+cursor.execute("CREATE DATABASE IF NOT EXISTS census_pipeline")
+cursor.execute("USE census_pipeline")
+
+def create_tables():
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS bronze (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        raw_data TEXT,
+        ingestion_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS silver (
+        age_group VARCHAR(50),
+        gender VARCHAR(20),
+        locality VARCHAR(100),
+        population INT,
+        year INT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS gold (
+        locality VARCHAR(100),
+        year INT,
+        total_population INT
+    )
+    """)
+
+    conn.commit()
+    log("Tables created")
+
+def extract_data():
+    dataframes = []
+
+    for file in os.listdir("data"):
+        if file.endswith(".csv"):
+            path = os.path.join("data", file)
+            df = pd.read_csv(path)
+            df["year"] = int(file.split("_")[-1].replace(".csv", ""))
+            dataframes.append(df)
+            log(f"Loaded file: {file}")
+
+    return pd.concat(dataframes, ignore_index=True)
+
+def load_bronze(df):
+    query = "INSERT INTO bronze (raw_data) VALUES (%s)"
+
+    data = [(json.dumps(row.to_dict()),) for _, row in df.iterrows()]
+
+    cursor.executemany(query, data)
+    conn.commit()
+    log("Bronze loaded")
+
+def transform_data(df):
+
+    df.columns = [col.lower().strip() for col in df.columns]
+
+    df = df.rename(columns={
+        "age": "age_group",
+        "sex": "gender"
+    })
+
+    df = df.dropna()
+
+    df["population"] = df["population"].astype(int)
+
+    log("Data transformed")
+    return df
+
+def load_silver(df):
+    query = """
+    INSERT INTO silver (age_group, gender, locality, population, year)
+    VALUES (%s, %s, %s, %s, %s)
+    """
+
+    data = [
+        (
+            row["age_group"],
+            row["gender"],
+            row["locality"],
+            int(row["population"]),
+            int(row["year"])
+        )
+        for _, row in df.iterrows()
+    ]
+
+    cursor.executemany(query, data)
+    conn.commit()
+    log("Silver loaded")
+
+def generate_gold():
+    cursor.execute("DELETE FROM gold")
+
+    cursor.execute("""
+    INSERT INTO gold
+    SELECT locality, year, SUM(population)
+    FROM silver
+    GROUP BY locality, year
+    """)
+
+    conn.commit()
+    log("Gold generated")
+
+def validate_data():
+    cursor.execute("""
+    SELECT SUM(population) FROM silver
+    """)
+    total = cursor.fetchone()[0]
+
+    log(f"Total population: {total}")
+
+def query_data():
+    print("\n--- QUERY MENU ---")
+    print("1. Total population by locality")
+    print("2. Population by gender")
+    choice = input("Enter choice: ")
+
+    if choice == "1":
+        cursor.execute("SELECT locality, SUM(population) FROM silver GROUP BY locality")
+        for row in cursor.fetchall():
+            print(row)
+
+    elif choice == "2":
+        cursor.execute("SELECT gender, SUM(population) FROM silver GROUP BY gender")
+        for row in cursor.fetchall():
+            print(row)
+
+def run_pipeline():
+    log("Pipeline started")
+    create_tables()
+    df_raw = extract_data()
+    load_bronze(df_raw)
+    df_clean = transform_data(df_raw)
+    load_silver(df_clean)
+    generate_gold()
+    validate_data()
+    log("Pipeline completed")
+    print("Census Pipeline Completed")
+
+if __name__ == "__main__":
+    run_pipeline()
+    query_data()
